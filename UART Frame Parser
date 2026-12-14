@@ -1,0 +1,317 @@
+/******************************************************************************
+
+                            Online C Compiler.
+                Code, Compile, Run and Debug C program online.
+Write your code in this editor and press "Run" button to compile and execute it.
+
+*******************************************************************************/
+
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+#define UART_SOF            0xAA
+#define MAX_PAYLOAD         16
+#define TIMEOUT_DISABLED    0
+#define TEST_TIMEOUT_MS     50
+#define ARRAY_LEN(a)        (sizeof(a) / sizeof((a)[0]))
+
+/* parser states */
+#define STATE_WAIT_SOF      0
+#define STATE_CMD           1
+#define STATE_LEN           2
+#define STATE_PAYLOAD       3
+#define STATE_CHECKSUM      4
+
+/* what parser_feed returns */
+#define ERR_LENGTH          -3
+#define ERR_TIMEOUT         -2
+#define ERR_CHECKSUM        -1
+#define IN_PROGRESS         0
+#define FRAME_OK            1
+
+/* positions in the counts[] array */
+#define COUNT_OK            0
+#define COUNT_CHECKSUM      1
+#define COUNT_TIMEOUT       2
+#define COUNT_LENGTH        3
+#define NUM_COUNTS          4
+
+typedef struct {
+    uint8_t cmd;
+    uint8_t len;
+    uint8_t payload[MAX_PAYLOAD];
+} Frame;
+
+typedef struct {
+    uint8_t state;
+    Frame frame;
+    uint8_t payload_index;
+    uint8_t checksum;
+    uint32_t timeout_ms;
+    uint32_t last_byte_ms;
+} Parser;
+
+/* one normal variable used by all the functions */
+Parser parser;
+
+/* how many times each event happened, use the COUNT_ names as index */
+uint32_t counts[NUM_COUNTS];
+
+/* go back to waiting for the start byte */
+void parser_reset(void)
+{
+    parser.state = STATE_WAIT_SOF;
+    parser.payload_index = 0;
+    parser.checksum = 0;
+}
+
+void parser_init(uint32_t timeout_ms)
+{
+    memset(&parser, 0, sizeof(parser));
+    parser.timeout_ms = timeout_ms;
+    parser_reset();
+}
+
+/* returns 1 if too much time passed since the last byte */
+uint8_t check_timeout(uint32_t now_ms)
+{
+    if (parser.timeout_ms == TIMEOUT_DISABLED) {
+        return 0;
+    }
+    if (parser.state == STATE_WAIT_SOF) {
+        return 0;
+    }
+    /* unsigned subtraction still works if the counter wraps around */
+    if ((uint32_t)(now_ms - parser.last_byte_ms) > parser.timeout_ms) {
+        return 1;
+    }
+    return 0;
+}
+
+/* give the parser one byte */
+int parser_feed(uint8_t byte, uint32_t now_ms)
+{
+    int result;
+
+    /* the timeout check must be first, before the byte is used */
+    if (check_timeout(now_ms)) {
+        parser_reset();
+        return ERR_TIMEOUT;
+    }
+    parser.last_byte_ms = now_ms;
+
+    /* waiting for start byte */
+    if (parser.state == STATE_WAIT_SOF) {
+        if (byte == UART_SOF) {
+            parser.state = STATE_CMD;
+        }
+        return IN_PROGRESS;
+    }
+
+    /* command byte */
+    if (parser.state == STATE_CMD) {
+        parser.frame.cmd = byte;
+        parser.checksum = byte;
+        parser.state = STATE_LEN;
+        return IN_PROGRESS;
+    }
+
+    /* length byte */
+    if (parser.state == STATE_LEN) {
+        if (byte > MAX_PAYLOAD) {
+            parser_reset();
+            return ERR_LENGTH;
+        }
+        parser.frame.len = byte;
+        parser.checksum = parser.checksum ^ byte;
+        if (byte == 0) {
+            parser.state = STATE_CHECKSUM;   /* no payload */
+        } else {
+            parser.state = STATE_PAYLOAD;
+        }
+        return IN_PROGRESS;
+    }
+
+    /* payload bytes */
+    if (parser.state == STATE_PAYLOAD) {
+        parser.frame.payload[parser.payload_index] = byte;
+        parser.payload_index++;
+        parser.checksum = parser.checksum ^ byte;
+        if (parser.payload_index >= parser.frame.len) {
+            parser.state = STATE_CHECKSUM;
+        }
+        return IN_PROGRESS;
+    }
+
+    /* checksum byte */
+    if (parser.state == STATE_CHECKSUM) {
+        if (byte == parser.checksum) {
+            result = FRAME_OK;
+        } else {
+            result = ERR_CHECKSUM;
+        }
+        /* frame stays in parser.frame so it can be printed after FRAME_OK */
+        parser.state = STATE_WAIT_SOF;
+        parser.payload_index = 0;
+        parser.checksum = 0;
+        return result;
+    }
+
+    /* should never get here */
+    parser_reset();
+    return IN_PROGRESS;
+}
+
+/* prints the start of every log line: time and byte value */
+void print_prefix(uint32_t time_ms, uint8_t byte)
+{
+    printf("t=%3lums byte=0x%02X -> ", (unsigned long)time_ms, byte);
+}
+
+void print_frame(void)
+{
+    uint8_t i;
+
+    printf("FRAME OK CMD=0x%02X LEN=%u PAYLOAD=[", parser.frame.cmd, parser.frame.len);
+    for (i = 0; i < parser.frame.len; i++) {
+        if (i > 0) {
+            printf(" ");
+        }
+        printf("%02X", parser.frame.payload[i]);
+    }
+    printf("]\n");
+}
+
+/* feeds a whole stream, prints each byte and counts the events */
+void feed_stream(const uint8_t bytes[], const uint32_t times[], uint8_t count)
+{
+    uint8_t i;
+    uint8_t refed;
+    uint32_t gap_ms;
+    int result;
+
+    for (i = 0; i < count; i++) {
+        /* time since the last byte, worked out before feeding */
+        gap_ms = times[i] - parser.last_byte_ms;
+        refed = 0;
+
+        result = parser_feed(bytes[i], times[i]);
+
+        if (result == ERR_TIMEOUT) {
+            counts[COUNT_TIMEOUT]++;
+            print_prefix(times[i], bytes[i]);
+            printf("TIMEOUT (%lums gap > %lums) -- parser reset\n",
+                   (unsigned long)gap_ms, (unsigned long)parser.timeout_ms);
+            /* the byte that arrived late may start a new frame, so feed it again */
+            result = parser_feed(bytes[i], times[i]);
+            refed = 1;
+        }
+
+        print_prefix(times[i], bytes[i]);
+
+        if (result == FRAME_OK) {
+            counts[COUNT_OK]++;
+            print_frame();
+        } else if (result == ERR_CHECKSUM) {
+            counts[COUNT_CHECKSUM]++;
+            printf("CHECKSUM ERROR -- parser reset\n");
+        } else if (result == ERR_LENGTH) {
+            counts[COUNT_LENGTH]++;
+            printf("INVALID LENGTH -- parser reset\n");
+        } else {
+            if (parser.state == STATE_WAIT_SOF) {
+                printf("discarded (waiting for SOF)");
+            } else {
+                printf("receiving...");
+            }
+            if (refed) {
+                printf(" (re-fed after reset)");
+            }
+            printf("\n");
+        }
+    }
+}
+
+/* runs one test, returns 1 if it passed */
+uint8_t run_test(const char *name, uint32_t timeout_ms,
+                 const uint8_t bytes[], const uint32_t times[], uint8_t count,
+                 uint32_t exp_ok, uint32_t exp_checksum, uint32_t exp_timeout)
+{
+    uint8_t passed;
+    uint8_t i;
+
+    printf("\n=== %s (timeout=%lums) ===\n", name, (unsigned long)timeout_ms);
+
+    /* clear the counters and start with a fresh parser */
+    for (i = 0; i < NUM_COUNTS; i++) {
+        counts[i] = 0;
+    }
+    parser_init(timeout_ms);
+
+    feed_stream(bytes, times, count);
+
+    passed = 1;
+    if (counts[COUNT_OK] != exp_ok) passed = 0;
+    if (counts[COUNT_CHECKSUM] != exp_checksum) passed = 0;
+    if (counts[COUNT_TIMEOUT] != exp_timeout) passed = 0;
+
+    printf("Result: %s (ok=%lu, checksum errors=%lu, timeouts=%lu)\n",
+           passed ? "PASS" : "FAIL",
+           (unsigned long)counts[COUNT_OK],
+           (unsigned long)counts[COUNT_CHECKSUM],
+           (unsigned long)counts[COUNT_TIMEOUT]);
+    return passed;
+}
+
+int main(void)
+{
+    /* 0x01 ^ 0x03 ^ 0x10 ^ 0x20 ^ 0x30 = 0x02 (the PDF says 0x22, which is wrong) */
+    const uint8_t clean_bytes[] = {UART_SOF, 0x01, 0x03, 0x10, 0x20, 0x30, 0x02};
+    const uint8_t bad_bytes[]   = {UART_SOF, 0x01, 0x03, 0x10, 0x20, 0x30, 0x22};
+    const uint32_t clean_times[] = {0, 5, 10, 15, 20, 25, 30};
+
+    /* frame cut off after 15 ms, a late byte arrives at 200 ms (185 ms gap),
+       then a good frame: 0x05 ^ 0x01 ^ 0x7F = 0x7B
+       same 10 arrival times as the PDF: 0 5 10 15 200 200 205 210 215 220 */
+    const uint8_t gap_bytes[] =
+        {UART_SOF, 0x01, 0x03, 0x10, 0x10, UART_SOF, 0x05, 0x01, 0x7F, 0x7B};
+    const uint32_t gap_times[] = {0, 5, 10, 15, 200, 200, 205, 210, 215, 220};
+
+    /* two frames in a row: 0x03^0x01^0x55 = 0x57 and 0x04^0x02^0xAA^0xBB = 0x17 */
+    const uint8_t pair_bytes[] =
+        {UART_SOF, 0x03, 0x01, 0x55, 0x57,
+         UART_SOF, 0x04, 0x02, 0xAA, 0xBB, 0x17};
+    const uint32_t pair_times[] = {0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50};
+
+    uint8_t passed = 1;
+
+    /* arguments at the end: expected ok, checksum errors, timeouts */
+    if (!run_test("Test 1: clean valid frame", TEST_TIMEOUT_MS,
+                  clean_bytes, clean_times, ARRAY_LEN(clean_bytes), 1, 0, 0)) {
+        passed = 0;
+    }
+    if (!run_test("Test 1b: wrong checksum 0x22 is rejected", TEST_TIMEOUT_MS,
+                  bad_bytes, clean_times, ARRAY_LEN(bad_bytes), 0, 1, 0)) {
+        passed = 0;
+    }
+    if (!run_test("Test 2: timeout mid-frame, then recovery", TEST_TIMEOUT_MS,
+                  gap_bytes, gap_times, ARRAY_LEN(gap_bytes), 1, 0, 1)) {
+        passed = 0;
+    }
+    if (!run_test("Test 3: two frames back to back", TEST_TIMEOUT_MS,
+                  pair_bytes, pair_times, ARRAY_LEN(pair_bytes), 2, 0, 0)) {
+        passed = 0;
+    }
+    if (!run_test("Test 4: timeout disabled", TIMEOUT_DISABLED,
+                  gap_bytes, gap_times, ARRAY_LEN(gap_bytes), 0, 1, 0)) {
+        passed = 0;
+    }
+
+    if (passed) {
+        printf("\nOverall: ALL TESTS PASSED\n");
+        return 0;
+    }
+    printf("\nOverall: SOME TESTS FAILED\n");
+    return 1;
+}
